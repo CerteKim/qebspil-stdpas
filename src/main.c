@@ -38,6 +38,7 @@ static EFI_STATUS efi_late_ebs(void)
 	EFI_STATUS status;
 
 	qlog("qebspil: late ExitBootServices at EL%u\n", current_el());
+	scm_sc8180x_rpmh_vote_mpss();
 	status = pil_finish_all();
 	qlog("qebspil: pil_finish_all -> %r (EL%u)\n", status, current_el());
 	if (status == EFI_NOT_FOUND)
@@ -56,12 +57,20 @@ static EFI_STATUS efi_late_ebs(void)
 	     (UINT32)QEBSPIL_SETTLE_MS);
 #endif
 
+
+
 	if (QEBSPIL_SETTLE_MS > 0) {
 		qlog("qebspil: waiting %u ms for the remoteprocs to settle\n",
 		     (UINT32)QEBSPIL_SETTLE_MS);
 		BS->Stall((UINTN)QEBSPIL_SETTLE_MS * 1000);
 		qlog("qebspil: settle done (EL%u)\n", current_el());
 	}
+
+#if QEBSPIL_SMP2P_LOG
+	smp2p_snapshot();
+#endif
+
+
 
 	return status;
 }
@@ -88,6 +97,8 @@ static EFI_STATUS efi_dtb_changed(void)
 		return EFI_SUCCESS; /* No remoteprocs found */
 	if (EFI_ERROR(status))
 		return status;
+
+	scm_sc8180x_assign_rmtfs_mem();
 
 	/* Register late EBS event (if not already) to start the rprocs later */
 	if (!ebs_event) {

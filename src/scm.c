@@ -23,6 +23,9 @@
 #ifdef QEBSPIL_STD_PAS
 
 #include "external/pil-proxy-protocol.h"
+#include "external/EFIScm.h"
+#include "external/scm_sip_interface.h"
+#include "external/CacheMaintenanceLib.h"
 
 /* include/linux/firmware/qcom/qcom_scm.h + drivers/firmware/qcom/qcom_scm.h */
 #define QCOM_SCM_SVC_PIL		0x02
@@ -175,10 +178,214 @@ static void scm_dump_protocols(void)
 }
 #endif /* QEBSPIL_DUMP_PROTOCOLS */
 
+struct sc8180x_vmperm {
+	UINT32 vmid, perm;
+	UINT64 ctx;
+	UINT32 ctx_size, unused;
+};
+
+struct sc8180x_assign_buf {
+	UINT32 src[16];
+	UINT64 region[8];
+	struct sc8180x_vmperm dest[4];
+};
+
+struct sc8180x_cmddb_entry {
+	UINT8 id[8];
+	UINT32 priority[2];
+	UINT32 addr;
+	UINT16 len;
+	UINT16 offset;
+} __attribute__((packed));
+
+struct sc8180x_cmddb_rsc {
+	UINT16 slv_id, header_offset, data_offset, cnt, version, reserved[3];
+} __attribute__((packed));
+
+struct sc8180x_cmddb_hdr {
+	UINT32 version;
+	UINT8 magic[4];
+	struct sc8180x_cmddb_rsc header[8];
+	UINT32 checksum, reserved;
+	UINT8 data[];
+} __attribute__((packed));
+
+static EFI_GUID sc8180x_qcom_scm_guid = {
+	0x77ed108d, 0x8524, 0x4b8b,
+	{ 0x9d, 0x2e, 0x34, 0x98, 0x7a, 0xec, 0xb9, 0xc1 }
+};
+static QCOM_SCM_PROTOCOL *sc8180x_scm_proto;
+static EFI_PHYSICAL_ADDRESS sc8180x_assign_page;
+static BOOLEAN sc8180x_rmtfs_assigned;
+
+static inline UINT32 sc8180x_mmio_r32(UINT64 addr)
+{
+	UINT32 v = *(volatile UINT32 *)(UINTN)addr;
+
+	__asm__ volatile("dsb sy" ::: "memory");
+	return v;
+}
+
+static inline void sc8180x_mmio_w32(UINT64 addr, UINT32 val)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile UINT32 *)(UINTN)addr = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static BOOLEAN sc8180x_cmddb_find(const char *name, UINT32 *out_addr,
+				  UINT32 *out_corner)
+{
+	const struct sc8180x_cmddb_hdr *hdr =
+		(const struct sc8180x_cmddb_hdr *)(UINTN)0x85f20000ULL;
+	UINT8 key[8] = { 0 };
+
+	for (UINTN k = 0; name[k] && k < 8; k++)
+		key[k] = (UINT8)name[k];
+	if (hdr->magic[0] != 0xdb || hdr->magic[1] != 0x30 ||
+	    hdr->magic[2] != 0x03 || hdr->magic[3] != 0x0c)
+		return FALSE;
+
+	for (UINTN i = 0; i < 8; i++) {
+		const struct sc8180x_cmddb_rsc *rsc = &hdr->header[i];
+		const struct sc8180x_cmddb_entry *ent;
+
+		if (!rsc->slv_id)
+			break;
+		ent = (const struct sc8180x_cmddb_entry *)(hdr->data + rsc->header_offset);
+		for (UINTN j = 0; j < rsc->cnt; j++, ent++) {
+			BOOLEAN ok = TRUE;
+
+			for (UINTN k = 0; k < 8; k++) {
+				if (ent->id[k] != key[k]) {
+					ok = FALSE;
+					break;
+				}
+			}
+			if (!ok)
+				continue;
+			*out_addr = ent->addr;
+			if (out_corner) {
+				const UINT16 *vlv =
+					(const UINT16 *)(hdr->data + rsc->data_offset + ent->offset);
+				UINT32 best = 0;
+
+				for (UINT32 idx = 0; idx < (UINT32)(ent->len / 2); idx++) {
+					if (vlv[idx])
+						best = idx;
+				}
+				*out_corner = best;
+			}
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+static void sc8180x_rpmh_write_amc(const char *name, UINT32 addr, UINT32 data)
+{
+	const UINT64 tcs = 0x18220d00ULL;
+	UINT32 ctrl, st = 0;
+
+	for (UINTN w = 0; w < 10000; w++) {
+		st = sc8180x_mmio_r32(tcs + 0x18);
+		if (st & 1)
+			break;
+		BS->Stall(1);
+	}
+	if (!(st & 1))
+		return;
+
+	sc8180x_mmio_w32(tcs + 0x30, 0x10108U);
+	sc8180x_mmio_w32(tcs + 0x34, addr);
+	sc8180x_mmio_w32(tcs + 0x38, data);
+	sc8180x_mmio_w32(tcs + 0x10, 1U);
+	sc8180x_mmio_w32(tcs + 0x1c, 1U);
+
+	ctrl = sc8180x_mmio_r32(tcs + 0x14);
+	ctrl &= ~((1U << 16) | (1U << 24));
+	sc8180x_mmio_w32(tcs + 0x14, ctrl);
+	(void)sc8180x_mmio_r32(tcs + 0x14);
+	ctrl |= (1U << 16);
+	sc8180x_mmio_w32(tcs + 0x14, ctrl);
+	(void)sc8180x_mmio_r32(tcs + 0x14);
+	ctrl |= (1U << 24);
+	sc8180x_mmio_w32(tcs + 0x14, ctrl);
+
+	for (UINTN w = 0; w < 20000; w++) {
+		st = sc8180x_mmio_r32(tcs + 0x18);
+		if (st & 1)
+			break;
+		BS->Stall(1);
+	}
+	sc8180x_mmio_w32(tcs + 0x08, 1U);
+	qlog("qebspil: rpmh %a addr=0x%x data=%u -> %a (cmdst=0x%x)\n",
+	     name, addr, data, (st & 1) ? "OK" : "TIMEOUT",
+	     sc8180x_mmio_r32(tcs + 0x3c));
+}
+
+void scm_sc8180x_rpmh_vote_mpss(void)
+{
+	UINT32 addr = 0, corner = 0;
+
+	if (sc8180x_cmddb_find("cx.lvl", &addr, &corner))
+		sc8180x_rpmh_write_amc("cx.lvl", addr, corner);
+	if (sc8180x_cmddb_find("mx.lvl", &addr, &corner))
+		sc8180x_rpmh_write_amc("mx.lvl", addr, corner);
+	if (sc8180x_cmddb_find("lcx.lvl", &addr, &corner))
+		sc8180x_rpmh_write_amc("lcx.lvl", addr, corner);
+	if (sc8180x_cmddb_find("lmx.lvl", &addr, &corner))
+		sc8180x_rpmh_write_amc("lmx.lvl", addr, corner);
+	if (sc8180x_cmddb_find("mss.lvl", &addr, &corner))
+		sc8180x_rpmh_write_amc("mss.lvl", addr, corner);
+	if (sc8180x_cmddb_find("xo.lvl", &addr, NULL))
+		sc8180x_rpmh_write_amc("xo.lvl", addr, 1);
+}
+
+void scm_sc8180x_assign_rmtfs_mem(void)
+{
+	struct sc8180x_assign_buf *a = (void *)sc8180x_assign_page;
+	UINT64 args[SCM_MAX_NUM_PARAMETERS] = { 0 };
+	UINT64 result[SCM_MAX_NUM_RESULTS] = { 0 };
+	EFI_STATUS st;
+
+	if (sc8180x_rmtfs_assigned || !sc8180x_scm_proto || !a)
+		return;
+
+	ZeroMem(a, EFI_PAGE_SIZE);
+	a->src[0] = 3; /* QCOM_SCM_VMID_HLOS */
+	a->region[0] = 0x85500000ULL;
+	a->region[1] = 0x200000ULL;
+	a->dest[0].vmid = 3;  /* HLOS */
+	a->dest[0].perm = 6;  /* RW */
+	a->dest[1].vmid = 15; /* MSS_MSA */
+	a->dest[1].perm = 6;  /* RW */
+	WriteBackInvalidateDataCacheRange(a, EFI_PAGE_SIZE);
+
+	args[0] = (UINT64)(UINTN)a->region;
+	args[1] = 16;
+	args[2] = (UINT64)(UINTN)a->src;
+	args[3] = 4;
+	args[4] = (UINT64)(UINTN)a->dest;
+	args[5] = 2 * sizeof(struct sc8180x_vmperm);
+
+	st = sc8180x_scm_proto->ScmSipSysCall(sc8180x_scm_proto,
+					      HYP_MEM_PROTECT_ASSIGN,
+					      HYP_MEM_PROTECT_ASSIGN_PARAM_ID,
+					      args, result);
+	qlog("qebspil: rmtfs_mem assign -> %r res=0x%lx/0x%lx/0x%lx\n",
+	     st, result[0], result[1], result[2]);
+	if (!EFI_ERROR(st) && result[0] == 0)
+		sc8180x_rmtfs_assigned = TRUE;
+}
+
 EFI_STATUS scm_init(void)
 {
 	qlog("qebspil: using the standard QCOM_SCM_SVC_PIL backend at EL%u\n",
 	     current_el());
+	LibLocateProtocol(&sc8180x_qcom_scm_guid, (VOID **)&sc8180x_scm_proto);
+	BS->AllocatePages(AllocateAnyPages, EfiBootServicesData, 1,
+			  &sc8180x_assign_page);
 
 #if QEBSPIL_DUMP_PROTOCOLS
 	scm_dump_protocols();
@@ -276,6 +483,14 @@ EFI_STATUS scm_pil_stop(UINT8 pas_id)
 	UINT64 Results[SCM_MAX_NUM_RESULTS];
 
 	return scm->ScmSipSysCall(scm, TZ_PIL_UNLOCK_XPU_ID, TZ_PIL_UNLOCK_XPU_ID_PARAM_ID, Parameters, Results);
+}
+
+void scm_sc8180x_assign_rmtfs_mem(void)
+{
+}
+
+void scm_sc8180x_rpmh_vote_mpss(void)
+{
 }
 
 #endif /* QEBSPIL_STD_PAS */

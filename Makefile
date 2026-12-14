@@ -33,9 +33,23 @@ FORMAT		:= -O efi-bsdrv-$(ARCH)
 QEBSPIL_ALWAYS_START	?= 0
 QEBSPIL_SETTLE_MS	?= 5000
 QEBSPIL_WAIT_SMP2P	?= 0
+# log the SMP2P state right before the switch, without waiting for it
+QEBSPIL_SMP2P_LOG	?= 0
+# continue when the per-subsystem PIL proxy protocol is not published
+QEBSPIL_PROXY_VOTE_OPTIONAL	?= 0
+# start the ADSP first and give it this many ms before the next DSP
+QEBSPIL_ADSP_FIRST	?= 0
+QEBSPIL_ADSP_HEADSTART_MS	?= 0
+# run PAS_SHUTDOWN once before loading a subsystem
+QEBSPIL_PRE_SHUTDOWN	?= 0
 EFI_CFLAGS		+= -DQEBSPIL_ALWAYS_START=$(QEBSPIL_ALWAYS_START)
 EFI_CFLAGS		+= -DQEBSPIL_SETTLE_MS=$(QEBSPIL_SETTLE_MS)
 EFI_CFLAGS		+= -DQEBSPIL_WAIT_SMP2P=$(QEBSPIL_WAIT_SMP2P)
+EFI_CFLAGS		+= -DQEBSPIL_SMP2P_LOG=$(QEBSPIL_SMP2P_LOG)
+EFI_CFLAGS		+= -DQEBSPIL_PROXY_VOTE_OPTIONAL=$(QEBSPIL_PROXY_VOTE_OPTIONAL)
+EFI_CFLAGS		+= -DQEBSPIL_ADSP_FIRST=$(QEBSPIL_ADSP_FIRST)
+EFI_CFLAGS		+= -DQEBSPIL_ADSP_HEADSTART_MS=$(QEBSPIL_ADSP_HEADSTART_MS)
+EFI_CFLAGS		+= -DQEBSPIL_PRE_SHUTDOWN=$(QEBSPIL_PRE_SHUTDOWN)
 
 # SCM backend: "abl" = QcomScmProtocol / TZ_PIL_* (upstream qebspil behaviour),
 # "std" = the standard QCOM_SCM_SVC_PIL interface the Linux kernel uses.

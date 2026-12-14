@@ -18,6 +18,10 @@ static const struct pil_type pil_types[] = {
 	 * PAS ids match the kernel's qcom_q6v5_pas resources.
 	 */
 	{
+		.compatible = "qcom,sc8180x-mpss-pas",
+		.id[PIL_MAIN].full = 4,
+	},
+	{
 		.compatible = "qcom,sc8180x-adsp-pas",
 		.id[PIL_MAIN].full = 1,
 		.proxy_guid = PIL_PROXY_ADSP_GUID,

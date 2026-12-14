@@ -76,11 +76,14 @@ void pil_free_all(void);
 const struct pil_type *pil_types_find(const char *compatible);
 
 EFI_STATUS smp2p_wait_for_remotes(void);
+void smp2p_snapshot(void);
 
 EFI_STATUS scm_init(void);
 EFI_STATUS scm_pil_init(UINT8 pas_id, EFI_PHYSICAL_ADDRESS metadata);
 EFI_STATUS scm_pil_mem_setup(UINT8 pas_id, EFI_PHYSICAL_ADDRESS addr, UINTN size);
 EFI_STATUS scm_pil_start(UINT8 pas_id);
 EFI_STATUS scm_pil_stop(UINT8 pas_id);
+void scm_sc8180x_assign_rmtfs_mem(void);
+void scm_sc8180x_rpmh_vote_mpss(void);
 
 #endif

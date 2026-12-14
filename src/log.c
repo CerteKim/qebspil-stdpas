@@ -39,7 +39,22 @@ static void qlog_open(void)
 		return;
 	}
 
-	/* \qebspil.log next to the binary; truncates a log from a previous boot */
+	/*
+	 * \qebspil.log next to the binary. Delete the previous one first: the
+	 * file is opened without truncation and written from the start, so a
+	 * longer log from an earlier boot used to survive behind the new one
+	 * and made the tail look like the current run.
+	 */
+	{
+		EFI_FILE_HANDLE old = NULL;
+
+		if (!EFI_ERROR(qlog_root->Open(qlog_root, &old, u"qebspil.log",
+					      EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) {
+			old->Delete(old);
+			old = NULL;
+		}
+	}
+
 	status = qlog_root->Open(qlog_root, &qlog_file, u"qebspil.log",
 				 EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ |
 				 EFI_FILE_MODE_WRITE, 0);

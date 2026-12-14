@@ -84,9 +84,21 @@ EFI_STATUS pil_prepare(struct pil *pil)
 		if (EFI_ERROR(status)) {
 			qlog("qebspil: Proxy vote failed for %a: %r\n",
 			      pil->type->compatible, status);
+#if QEBSPIL_PROXY_VOTE_OPTIONAL
+			/*
+			 * The laptop firmware publishes the SCM SIP protocol but
+			 * not the per-subsystem PIL proxy protocols.  The vote
+			 * only keeps the rails up while the bootloader owns the
+			 * DSP, and on this board they are on anyway, so carry on
+			 * and let the PAS/SIP calls decide.
+			 */
+			qlog("qebspil: continuing without the proxy vote\n");
+#else
 			return status;
+#endif
+		} else {
+			qlog("qebspil: proxy vote ok for %a\n", pil->type->compatible);
 		}
-		qlog("qebspil: proxy vote ok for %a\n", pil->type->compatible);
 	}
 #endif
 
@@ -133,6 +145,17 @@ static EFI_STATUS pil_finish(struct pil *pil)
 
 		if (!pil_has_component(pil, c))
 			continue;
+
+#if QEBSPIL_PRE_SHUTDOWN
+		/*
+		 * Clear whatever state the firmware may have left on the
+		 * subsystem before loading a fresh image.  A subsystem that
+		 * was never started answers with an error, which is fine.
+		 */
+		status = scm_pil_stop(pil->type->id[c].full);
+		qlog("qebspil: pre-start PAS shutdown(%u) -> %r (ignored)\n",
+		     pil->type->id[c].full, status);
+#endif
 
 		status = scm_pil_init(pil->type->id[c].full, fw->metadata);
 		if (EFI_ERROR(status)) {
@@ -200,11 +223,53 @@ const struct pil *pil_loaded(UINTN index)
 	return &loaded_pil[index];
 }
 
+#if QEBSPIL_ADSP_FIRST
+static BOOLEAN pil_is_adsp(const struct pil *pil)
+{
+	for (enum pil_component c = 0; c < PIL_COMPONENTS; c++)
+		if (pil_has_component(pil, c) && pil->type->id[c].full == 1)
+			return TRUE;
+
+	return FALSE;
+}
+#endif
+
 EFI_STATUS pil_finish_all(void)
 {
 	EFI_STATUS found = EFI_NOT_FOUND;
 	EFI_STATUS status;
 
+#if QEBSPIL_ADSP_FIRST
+	/*
+	 * Start the ADSP first and give it a head start before the next DSP.
+	 * On the Xiaomi Book S 12.4 the SLPI is the only subsystem that fails
+	 * to come up when qebspil starts it, and it is also the only one that
+	 * lives behind the LPASS power/clock state the ADSP brings up.  Two
+	 * passes: ADSP first, then everything else in device tree order.
+	 */
+	for (int pass = 0; pass < 2; pass++) {
+		for (UINTN i = 0; i < ARRAY_SIZE(loaded_pil); i++) {
+			BOOLEAN adsp;
+
+			if (!loaded_pil[i].type)
+				break;
+
+			adsp = pil_is_adsp(&loaded_pil[i]);
+			if (adsp != (pass == 0))
+				continue;
+
+			status = pil_finish(&loaded_pil[i]);
+			if (!EFI_ERROR(status))
+				found = EFI_SUCCESS;
+
+			if (adsp && QEBSPIL_ADSP_HEADSTART_MS > 0) {
+				qlog("qebspil: ADSP head start: waiting %u ms before the next DSP\n",
+				     (UINT32)QEBSPIL_ADSP_HEADSTART_MS);
+				BS->Stall((UINTN)QEBSPIL_ADSP_HEADSTART_MS * 1000);
+			}
+		}
+	}
+#else
 	for (UINTN i = 0; i < ARRAY_SIZE(loaded_pil); i++) {
 		if (!loaded_pil[i].type)
 			break;
@@ -213,6 +278,7 @@ EFI_STATUS pil_finish_all(void)
 		if (!EFI_ERROR(status))
 			found = EFI_SUCCESS;
 	}
+#endif
 
 	return found;
 }
